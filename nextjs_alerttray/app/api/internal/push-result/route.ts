@@ -4,7 +4,7 @@ import { CommandBus } from '@/lib/cqrs/command-bus';
 import { QueryBus } from '@/lib/cqrs/query-bus';
 import { initializeSystem } from '@/lib/startup';
 import { parseEmailRecipientFailure } from '@/lib/delivery/email-failure-policy';
-import { suppressEmailAfterFailure } from '@/lib/delivery/email-suppressions';
+import { recordEmailRecipientFailure } from '@/lib/delivery/email-suppressions';
 import { endpointOfRecipient, WebPushSubscriptionService } from '@/lib/web-push/subscriptions';
 
 /**
@@ -52,7 +52,7 @@ export async function POST(request: NextRequest) {
           recipientFailure.recipient !== task.recipient.trim().toLowerCase())) {
         return NextResponse.json({ error: 'Invalid email recipient failure' }, { status: 400 });
       }
-      if (recipientFailure) suppressEmailAfterFailure(recipientFailure, task.id);
+      if (recipientFailure) recordEmailRecipientFailure(recipientFailure, task.id);
       
       if (webPushSubscriptionExpired === true && !success && task.channel === 'webpush') {
         const endpoint = endpointOfRecipient(task.recipient);

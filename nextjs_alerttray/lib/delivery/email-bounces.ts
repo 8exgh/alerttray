@@ -1,7 +1,7 @@
 import { QueryBus } from '@/lib/cqrs/query-bus';
 import { CommandBus } from '@/lib/cqrs/command-bus';
 import { parseEmailRecipientFailure } from './email-failure-policy';
-import { suppressEmailAfterFailure } from './email-suppressions';
+import { recordEmailRecipientFailure } from './email-suppressions';
 
 export interface EmailBounceReport {
   originalMessageId: string;
@@ -28,7 +28,8 @@ export async function recordEmailBounce(report: EmailBounceReport): Promise<bool
   if (!task) return false;
   // Commit the block before acknowledging the bounce, without waiting for the
   // asynchronous projection. A failed write makes the monitor retry the report.
-  suppressEmailAfterFailure(report, task.id);
+  // Repeated-bounce windows use the send time, not when the notice was read.
+  recordEmailRecipientFailure(report, task.id, task.completedAt ?? new Date());
   await new CommandBus().dispatch({
     userId: task.userId,
     aggregateId: task.id,

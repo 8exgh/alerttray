@@ -183,9 +183,21 @@ Confirmed permanent recipient failures automatically add the address to the priv
 table in the system database. This covers missing/invalid destinations (`5.1.1`, `5.1.2`, `5.1.3`), moved
 mailboxes without forwarding (`5.1.6`), null MX destinations (`5.1.10`) and permanently disabled mailboxes
 (`5.2.1`), following the [enhanced status code registry](https://www.iana.org/assignments/smtp-enhanced-status-codes/).
-Immediate SMTP `RCPT TO` rejections with these enhanced codes also suppress the recipient. Full mailboxes,
-temporary failures, sender errors, generic `550` responses and content/policy failures do not automatically
-block future messages. They can still be blocked explicitly using the worker's operator-managed list.
+Immediate SMTP `RCPT TO` rejections with these enhanced codes also suppress the recipient.
+
+Other bounces (full mailboxes, generic `550`/`5.0.0`, policy rejections such as `5.7.1`) block the address
+once they keep recurring. Either rule applies:
+
+- **3 bounces spread over at least 24 hours** (first to last), or
+- **more than 10 bounces within any 24 hours**.
+
+Each failed delivery counts once, timed by when the message was **sent**, so a backlog of old notices read
+together is not mistaken for a burst. Only the last 30 days count. Failures caused by our own sender or
+message never count, so a broken SPF/DKIM/DMARC setup cannot block every recipient: `5.1.7`, `5.1.8`,
+`5.3.4`, `5.6.x`, `5.7.7`–`5.7.9`, `5.7.23`–`5.7.27`. Temporary (`4.x.x`) failures and delay notices are
+not bounces and never count. The thresholds are `REPEATED_BOUNCE_POLICY` in
+`nextjs_alerttray/lib/delivery/email-failure-policy.ts`; the history is the system database's
+`email_bounce_history` table. Addresses can still be blocked explicitly with the worker's operator-managed list.
 
 Every real email send checks the shared list through the authenticated
 `POST /api/internal/email-suppressions/check` endpoint before contacting SMTP, including already queued
@@ -194,8 +206,8 @@ returns only a boolean; no list or reason is exposed to clients. A failed check 
 fails the task. Messages already in flight when a block is recorded cannot be recalled.
 
 The first check scans the last 30 days. Existing SMTP IDs are recovered from completion events during
-the database migration. Previously recorded qualifying bounce/SMTP failures also populate the suppression
-table on its first creation, even when the mailbox cursor has passed those notices.
+the database migration. Previously recorded bounce/SMTP failures also populate the suppression table and
+the bounce history when those tables are first created, even when the mailbox cursor has passed those notices.
 Subsequent checks resume from `data/email-bounce-checkpoint.json`; keep the
 worker's data volume mounted. API/mailbox failures are retried without advancing past the failed report.
 Deploy the Next.js backend **before** the worker to activate this feature; mailbox authentication still needs to
@@ -234,12 +246,20 @@ ORDER BY bounced_at DESC;
 To inspect automatic blocks, query the **system** database (`data/system/system.db`):
 
 ```sql
-SELECT recipient, status, diagnostic, source_task_id, created_at
+SELECT recipient, reason, status, diagnostic, source_task_id, created_at
 FROM email_suppressions ORDER BY created_at DESC;
 ```
 
-An operator can remove a corrected address from that table to allow future sends. A new qualifying failure
-will block it again. The explicit worker list and `EMAIL_SUPPRESSION_LIST` are independent and still apply.
+`reason` is `permanent_failure`, `repeated_bounces` (3 over at least a day) or `bounce_burst` (more than 10
+in a day). To allow future sends to a corrected address, remove it from both tables, otherwise its past
+bounces still count toward the next decision:
+
+```sql
+DELETE FROM email_suppressions WHERE recipient = 'user@example.com';
+DELETE FROM email_bounce_history WHERE recipient = 'user@example.com';
+```
+
+A new qualifying failure will block it again. The explicit worker list and `EMAIL_SUPPRESSION_LIST` are independent and still apply.
 
 ### Contact details API
 ```bash

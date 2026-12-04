@@ -1,15 +1,17 @@
 import { getSystemDatabase } from '@/lib/infrastructure/database/connection';
-import { isPermanentRecipientFailure, type EmailRecipientFailure } from './email-failure-policy';
+import type { EmailRecipientFailure } from './email-failure-policy';
+import { applyEmailRecipientFailure } from './email-suppression-store';
 
-/** Global, operator-only suppression across users and workers. No expiry. */
-export function suppressEmailAfterFailure(failure: EmailRecipientFailure, taskId: string): void {
-  if (!isPermanentRecipientFailure(failure.status)) return;
+/**
+ * Records a recipient failure (bounce or SMTP RCPT TO rejection) and, when the
+ * policy says so, blocks the address globally: across users and workers, no expiry.
+ * `sentAt` is when the failed message was sent; repeated-bounce windows use it so a
+ * batch of old notices arriving together does not look like a burst.
+ */
+export function recordEmailRecipientFailure(failure: EmailRecipientFailure, taskId: string, sentAt: Date = new Date()): void {
   const db = getSystemDatabase();
   try {
-    db.prepare(`
-      INSERT OR IGNORE INTO email_suppressions (recipient, status, diagnostic, source_task_id, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(failure.recipient.trim().toLowerCase(), failure.status, failure.diagnostic, taskId, new Date().toISOString());
+    db.transaction(() => applyEmailRecipientFailure(db, failure, taskId, sentAt.toISOString()))();
   } finally { db.close(); }
 }
 

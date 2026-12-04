@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import type { LegacyPushTaskRow } from '@/types/db-types';
-import { isPermanentRecipientFailure } from '@/lib/delivery/email-failure-policy';
+import { applyEmailRecipientFailure } from '@/lib/delivery/email-suppression-store';
 import { CHANNELS } from '@/lib/delivery/routing-policy';
 
 const DATABASE_PATH = process.env.DATABASE_PATH || './data';
@@ -145,35 +145,49 @@ export function getSystemDatabase(): Database.Database {
   // Migrations for databases created before contact details existed.
   ensureColumn(db, 'users', 'phone_number', 'TEXT');
   ensureColumn(db, 'users', 'notification_email', 'TEXT');
-  if (!tableExists(db, 'email_suppressions')) {
-    db.transaction(() => {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS email_suppressions (
-          recipient TEXT PRIMARY KEY,
-          status TEXT NOT NULL,
-          diagnostic TEXT NOT NULL,
-          source_task_id TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        )
-      `);
-      backfillEmailSuppressions(db);
-    })();
-  }
+  const newSuppressions = !tableExists(db, 'email_suppressions');
+  const newBounceHistory = !tableExists(db, 'email_bounce_history');
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS email_suppressions (
+        recipient TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        diagnostic TEXT NOT NULL,
+        source_task_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT 'permanent_failure'
+      );
+      -- One row per failed email delivery (bounce or RCPT TO rejection), for the
+      -- repeated-bounce rule. sent_at is when the failed message was sent.
+      CREATE TABLE IF NOT EXISTS email_bounce_history (
+        recipient TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        diagnostic TEXT NOT NULL,
+        sent_at TEXT NOT NULL,
+        PRIMARY KEY (recipient, task_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_email_bounce_history_sent ON email_bounce_history(recipient, sent_at);
+    `);
+    ensureColumn(db, 'email_suppressions', 'reason', `TEXT NOT NULL DEFAULT 'permanent_failure'`);
+    if (newSuppressions || newBounceHistory) replayEmailFailures(db, newSuppressions);
+  })();
   
   return db;
 }
 
-/** Previously processed bounces may already be behind the worker's IMAP cursor. */
-function backfillEmailSuppressions(db: Database.Database): void {
-  const insert = db.prepare(`
-    INSERT OR IGNORE INTO email_suppressions (recipient, status, diagnostic, source_task_id, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `);
+/** Previously processed bounces may already be behind the worker's IMAP cursor, so the
+ * block list and bounce history are rebuilt from events when their tables are first created. */
+function replayEmailFailures(db: Database.Database, suppressPermanent: boolean): void {
+  const now = Date.now();
   for (const userId of getAllUserIds()) {
     const filename = path.join(DATABASE_PATH, 'users', userId, 'write.db');
     if (!fs.existsSync(filename)) continue;
     const events = new Database(filename, { readonly: true });
     try {
+      const sentAt = new Map((events.prepare(`
+        SELECT aggregate_id, created_at FROM events WHERE event_type = 'DeliveryTaskCompletedEvent'
+      `).all() as { aggregate_id: string; created_at: string }[]).map(row => [row.aggregate_id, row.created_at]));
       const rows = events.prepare(`
         SELECT aggregate_id, event_type, event_data, created_at FROM events
         WHERE event_type IN ('EmailDeliveryBouncedEvent', 'DeliveryTaskFailedEvent')
@@ -181,10 +195,12 @@ function backfillEmailSuppressions(db: Database.Database): void {
       `).iterate() as Iterable<{ aggregate_id: string; event_type: string; event_data: string; created_at: string }>;
       for (const row of rows) {
         const data = JSON.parse(row.event_data);
-        const failure = row.event_type === 'EmailDeliveryBouncedEvent' ? data : data.emailFailure;
-        if (failure && typeof failure.recipient === 'string' && isPermanentRecipientFailure(failure.status)) {
-          insert.run(failure.recipient.trim().toLowerCase(), failure.status, failure.diagnostic, row.aggregate_id, row.created_at);
-        }
+        const bounced = row.event_type === 'EmailDeliveryBouncedEvent';
+        const failure = bounced ? data : data.emailFailure;
+        if (!failure || typeof failure.recipient !== 'string' || typeof failure.status !== 'string') continue;
+        applyEmailRecipientFailure(db, {
+          recipient: failure.recipient, status: failure.status, diagnostic: String(failure.diagnostic ?? '')
+        }, row.aggregate_id, (bounced && sentAt.get(row.aggregate_id)) || row.created_at, { now, suppressPermanent });
       }
     } finally { events.close(); }
   }
